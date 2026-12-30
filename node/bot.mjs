@@ -180,7 +180,10 @@ async function tick() {
   console.log(`tradable symbols=${tradable.size} listed markets=${markets.length}/${allMarkets.length}`);
   const equity = Number(account.equity);
   const positions = new Map(
-    (posList.items ?? []).map((p) => [String(p.symbol), { qty: Number(p.qty), qtyText: String(p.qty) }]),
+    (posList.items ?? []).map((p) => [String(p.symbol), {
+      qty: Number(p.qty), qtyText: String(p.qty),
+      avgCost: Number(p.avg_cost ?? 0), mark: Number(p.mark_price ?? 0),
+    }]),
   );
   console.log(`equity=$${equity.toFixed(2)} cash=$${Number(account.cash).toFixed(2)} positions=${positions.size} markets=${markets.length}`);
 
@@ -203,7 +206,10 @@ async function tick() {
     const minsToEnd = (RACE_END_MS - now) / 60_000;
     const recycle = found.s.price >= 0.998 && found.m.endMs - now > DAY_MS_LIKE;
     const finalFlatten = minsToEnd <= 45 && found.s.price < 0.985;
-    if ((shouldExit(found.s.price) || recycle || finalFlatten) && now < RACE_END_MS) {
+    // Collapse exit only for carry favorites (bought >= 0.80); cheap convex
+    // tickets are held to settlement by design.
+    const collapse = pos.avgCost >= 0.8 && shouldExit(found.s.price);
+    if ((collapse || recycle || finalFlatten) && now < RACE_END_MS) {
       try {
         await placeOrder(state, commit8, { symbol, side: 'sell', qty: pos.qtyText });
         orders += 1;
