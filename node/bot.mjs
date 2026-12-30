@@ -18,7 +18,7 @@ import {
 
 const API = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
 const DRY = process.env.DRY_RUN === '1';
-const CHUNK_USD = 2_500; // stay under the venue volume cap per order
+const CHUNK_USD = 6_000; // one order per market per tick (venue: 30 orders / 10 min)
 const MIN_ORDER_USD = 200;
 const DAY_MS_LIKE = 86_400_000;
 
@@ -146,19 +146,38 @@ async function placeOrder(state, commit8, order) {
   return body;
 }
 
+/** Symbols the venue actually lists as tradable (not close-only). */
+async function fetchTradable() {
+  const set = new Set();
+  let cursor = '';
+  for (let page = 0; page < 40; page++) {
+    const doc = await api(`/v1/instruments?asset_class=prediction&resolution_status=open&limit=500${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+    for (const i of doc.items ?? []) {
+      if (i.tradable && !i.close_only) set.add(i.symbol);
+    }
+    if (!doc.has_more || !doc.next_cursor) break;
+    cursor = doc.next_cursor;
+  }
+  return set;
+}
+
 async function tick() {
   const commit8 = need('RACE_COMMIT8').toLowerCase();
   if (!/^[0-9a-f]{8}$/.test(commit8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
   const statePath = resolve(process.env.BOT_STATE || '../private/state.json');
   const state = loadState(statePath);
-  const maxOrders = Number(process.env.MAX_ORDERS_PER_TICK || 90);
+  const maxOrders = Number(process.env.MAX_ORDERS_PER_TICK || 28);
   let orders = 0;
 
-  const [account, posList, markets] = await Promise.all([
+  const [account, posList, allMarkets, tradable] = await Promise.all([
     api('/v1/account'),
     api('/v1/positions'),
     fetchMarkets(),
+    fetchTradable(),
   ]);
+  // Only markets whose both sides the venue lists can be ordered or pair-locked.
+  const markets = allMarkets.filter((m) => m.sides.every((s) => tradable.has(s.symbol)));
+  console.log(`tradable symbols=${tradable.size} listed markets=${markets.length}/${allMarkets.length}`);
   const equity = Number(account.equity);
   const positions = new Map(
     (posList.items ?? []).map((p) => [String(p.symbol), { qty: Number(p.qty), qtyText: String(p.qty) }]),

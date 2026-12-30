@@ -123,6 +123,8 @@ const CLUSTER_WORDS = [
 
 /** v2 cluster: shared underlying/theme keyword wins over slug prefix. */
 export function clusterKeyV2(slug) {
+  if (slug.includes('best-ai-model')) return 'theme:ai-model';
+  if (slug.includes('ceasefire')) return 'theme:ceasefire';
   const tokens = slug.split('-').filter(Boolean);
   for (const w of CLUSTER_WORDS) if (tokens.includes(w)) return `theme:${w}`;
   // Sports fixtures: league + two team codes identify one match.
@@ -134,9 +136,16 @@ export function clusterKeyV2(slug) {
 
 export const CARRY_V2 = {
   ...CARRY,
-  perMarketCap: 0.035,
-  clusterCap: 0.09,
-  grossTarget: 0.85,
+  // The venue lists only ~112 prediction symbols, so filters fit that
+  // curated universe rather than all of Polymarket.
+  minPrice: 0.85,
+  maxSpread: 0.02,
+  minVolume24: 3_000,
+  minLiquidity: 3_000,
+  maxDaysToEnd: 12,
+  perMarketCap: 0.05,
+  clusterCap: 0.12,
+  grossTarget: 0.88,
   maxMarkets: 38,
   // In-play sports flip fast: only near-decided prices close to the end.
   inPlayHours: 5,

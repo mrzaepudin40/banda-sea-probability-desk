@@ -103,7 +103,7 @@ import {
 
 test('v2 clusters group correlated underlyings', () => {
   assert.equal(clusterKeyV2('will-bitcoin-dip-to-45k'), clusterKeyV2('bitcoin-above-52k-on-december-31'));
-  assert.equal(clusterKeyV2('us-x-cuba-ceasefire'), clusterKeyV2('will-the-us-invade-cuba'));
+  assert.equal(clusterKeyV2('us-x-cuba-ceasefire'), clusterKeyV2('israel-x-iran-ceasefire'));
   assert.notEqual(clusterKeyV2('will-bitcoin-dip'), clusterKeyV2('will-ethereum-dip'));
 });
 
