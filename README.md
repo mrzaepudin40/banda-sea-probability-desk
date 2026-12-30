@@ -21,6 +21,11 @@ sized bravely but cluster-capped so one tail outcome cannot sink a day split.
 - Exit a position whose price collapses (thesis broken); otherwise hold to
   settlement or the deadline mark. Every race order is tagged
   `mf1.<commit8>.<n>`.
+- v2 adds correlation-aware theme clusters (all Bitcoin barriers share one
+  cap), an in-play sports filter, a capped convex sleeve of small tickets on
+  cheap heavily-traded contracts, YES+NO pair locks when both sides cost
+  under $1 combined, a drawdown guard that scales buying down, take-profit
+  recycling, and a Monte-Carlo MPPM check of the basket each tick.
 
 ## Run it
 

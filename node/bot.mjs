@@ -11,12 +11,16 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { rankCarry, allocate, shouldExit, RACE_END_MS } from './strategy.mjs';
+import {
+  rankCarryV2, allocate, shouldExit, RACE_END_MS, CARRY_V2,
+  rankConvex, allocateConvex, pairLockEdge, guardScale, simulateBasket,
+} from './strategy.mjs';
 
 const API = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
 const DRY = process.env.DRY_RUN === '1';
 const CHUNK_USD = 2_500; // stay under the venue volume cap per order
 const MIN_ORDER_USD = 200;
+const DAY_MS_LIKE = 86_400_000;
 
 function need(name) {
   const v = process.env[name]?.trim();
@@ -147,7 +151,7 @@ async function tick() {
   if (!/^[0-9a-f]{8}$/.test(commit8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
   const statePath = resolve(process.env.BOT_STATE || '../private/state.json');
   const state = loadState(statePath);
-  const maxOrders = Number(process.env.MAX_ORDERS_PER_TICK || 48);
+  const maxOrders = Number(process.env.MAX_ORDERS_PER_TICK || 90);
   let orders = 0;
 
   const [account, posList, markets] = await Promise.all([
@@ -162,8 +166,11 @@ async function tick() {
   console.log(`equity=$${equity.toFixed(2)} cash=$${Number(account.cash).toFixed(2)} positions=${positions.size} markets=${markets.length}`);
 
   const now = Date.now();
-  const ranked = rankCarry(markets, now);
-  const targets = allocate(ranked, equity);
+  const ranked = rankCarryV2(markets, now);
+  const scale = guardScale(equity);
+  const targets = allocate(ranked, equity, { ...CARRY_V2, grossTarget: CARRY_V2.grossTarget * scale });
+  const sim = simulateBasket(targets, equity);
+  console.log(`guard scale=${scale} sim medianMPPM=${sim.medianMppm.toFixed(3)} p10MPPM=${sim.p10Mppm.toFixed(3)} medianProfit=$${sim.medianProfit.toFixed(0)} probProfit=${(sim.probProfit * 100).toFixed(0)}%`);
   const books = await fetchBooks(targets.map((t) => t.fav.token));
   console.log(`carry candidates=${ranked.length} targets=${targets.length} gross=$${targets.reduce((s, t) => s + t.targetUsd, 0).toFixed(0)}`);
 
@@ -174,7 +181,10 @@ async function tick() {
     if (pos.qty <= 0 || orders >= maxOrders) continue;
     const found = symbolToMarket.get(symbol);
     if (!found) continue;
-    if (shouldExit(found.s.price) && now < RACE_END_MS) {
+    const minsToEnd = (RACE_END_MS - now) / 60_000;
+    const recycle = found.s.price >= 0.998 && found.m.endMs - now > DAY_MS_LIKE;
+    const finalFlatten = minsToEnd <= 45 && found.s.price < 0.985;
+    if ((shouldExit(found.s.price) || recycle || finalFlatten) && now < RACE_END_MS) {
       try {
         await placeOrder(state, commit8, { symbol, side: 'sell', qty: pos.qtyText });
         orders += 1;
@@ -202,6 +212,46 @@ async function tick() {
       } catch (err) {
         console.error(`buy refused ${t.fav.symbol}: ${err.message}`);
         break;
+      }
+    }
+  }
+
+  // Convex sleeve: capped lottery tickets, one per theme, settle in window.
+  if (scale > 0 && now < RACE_END_MS - 6 * 3_600_000) {
+    const convex = allocateConvex(rankConvex(markets, now), equity);
+    for (const t of convex) {
+      if (orders >= maxOrders) break;
+      if (positions.has(t.fav.symbol)) continue;
+      try {
+        await placeOrder(state, commit8, { symbol: t.fav.symbol, side: 'buy', notional: t.targetUsd.toFixed(2) });
+        orders += 1;
+      } catch (err) {
+        console.error(`convex refused ${t.fav.symbol}: ${err.message}`);
+      }
+    }
+  }
+
+  // Pair locks: both sides for less than $1 combined is a locked settlement.
+  if (scale > 0 && orders < maxOrders) {
+    const liquid = markets
+      .filter((m) => m.volume24 >= 20_000 && m.endMs > now && m.endMs <= RACE_END_MS)
+      .slice(0, 60);
+    const pairBooks = await fetchBooks(liquid.flatMap((m) => m.sides.map((s) => s.token)));
+    for (const m of liquid) {
+      if (orders + 2 > maxOrders) break;
+      const [a, b] = m.sides.map((s) => pairBooks.get(s.token));
+      if (!a || !b) continue;
+      if (pairLockEdge(a.ask, b.ask) < 0.004) continue;
+      if (positions.has(m.sides[0].symbol) || positions.has(m.sides[1].symbol)) continue;
+      const qty = Math.floor((equity * 0.015) / (a.ask + b.ask));
+      if (qty < 5) continue;
+      try {
+        await placeOrder(state, commit8, { symbol: m.sides[0].symbol, side: 'buy', qty: String(qty) });
+        await placeOrder(state, commit8, { symbol: m.sides[1].symbol, side: 'buy', qty: String(qty) });
+        orders += 2;
+        console.log(`pair lock ${m.slug} edge=${pairLockEdge(a.ask, b.ask).toFixed(4)} qty=${qty}`);
+      } catch (err) {
+        console.error(`pair lock refused ${m.slug}: ${err.message}`);
       }
     }
   }

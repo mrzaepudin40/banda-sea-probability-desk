@@ -95,3 +95,53 @@ test('contract symbol naming matches venue convention', () => {
   const long = contractSymbol('a-very-long-market-slug-that-keeps-going-and-going-and-going-on', 'YES', '999');
   assert.ok(long.length <= 64 && long.endsWith('_YES.POLYMARKET'));
 });
+
+import {
+  clusterKeyV2, rankCarryV2, rankConvex, allocateConvex, pairLockEdge,
+  guardScale, simulateBasket, CARRY_V2,
+} from '../node/strategy.mjs';
+
+test('v2 clusters group correlated underlyings', () => {
+  assert.equal(clusterKeyV2('will-bitcoin-dip-to-45k'), clusterKeyV2('bitcoin-above-52k-on-december-31'));
+  assert.equal(clusterKeyV2('us-x-cuba-ceasefire'), clusterKeyV2('will-the-us-invade-cuba'));
+  assert.notEqual(clusterKeyV2('will-bitcoin-dip'), clusterKeyV2('will-ethereum-dip'));
+});
+
+test('v2 filters in-play sports unless near-decided', () => {
+  const soon = market({ slug: 'epl-aaa-bbb-2026-12-30-total', endMs: NOW + 3 * 3_600_000,
+    sides: [{ side: 'YES', price: 0.92, token: 'a', symbol: 'A_YES.POLYMARKET' },
+            { side: 'NO', price: 0.08, token: 'b', symbol: 'A_NO.POLYMARKET' }] });
+  assert.equal(rankCarryV2([soon], NOW).length, 0);
+  const decided = market({ slug: 'epl-ccc-ddd-2026-12-30-total', endMs: NOW + 3 * 3_600_000,
+    sides: [{ side: 'YES', price: 0.985, token: 'a', symbol: 'A_YES.POLYMARKET' },
+            { side: 'NO', price: 0.015, token: 'b', symbol: 'A_NO.POLYMARKET' }] });
+  assert.equal(rankCarryV2([decided], NOW).length, 1);
+});
+
+test('convex sleeve caps tickets and themes', () => {
+  const markets = Array.from({ length: 30 }, (_, i) => market({
+    slug: `event-${i}-bitcoin-special-${i}`, volume24: 100_000 - i,
+    sides: [{ side: 'YES', price: 0.08, token: `y${i}`, symbol: `S${i}_YES.POLYMARKET` },
+            { side: 'NO', price: 0.92, token: `n${i}`, symbol: `S${i}_NO.POLYMARKET` }],
+  }));
+  const picks = allocateConvex(rankConvex(markets, NOW), 100_000);
+  assert.equal(picks.length, 1); // all one bitcoin theme
+  assert.ok(Math.abs(picks[0].targetUsd - 350) < 1e-9);
+});
+
+test('pair lock edge and guard scale', () => {
+  assert.ok(pairLockEdge(0.6, 0.39) > 0.009);
+  assert.ok(pairLockEdge(0.6, 0.41) < 0);
+  assert.equal(guardScale(100_000), 1);
+  assert.equal(guardScale(97_500), 0.5);
+  assert.equal(guardScale(94_000), 0);
+});
+
+test('simulator: diversified carry basket is usually profitable', () => {
+  const markets = Array.from({ length: 30 }, (_, i) =>
+    market({ slug: `theme${i}-event-by-december-31` }));
+  const targets = allocate(rankCarryV2(markets, NOW), 100_000, CARRY_V2);
+  const sim = simulateBasket(targets, 100_000, { trials: 300 });
+  assert.ok(sim.probProfit > 0.6, `probProfit ${sim.probProfit}`);
+  assert.ok(sim.medianProfit > 0);
+});

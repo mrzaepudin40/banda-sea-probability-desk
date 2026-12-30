@@ -109,3 +109,145 @@ export function mppm(dailyReturns, gamma = 10, periodsPerYear = 365) {
 export function shouldExit(bid) {
   return bid <= 0.8;
 }
+
+// ---------------------------------------------------------------------------
+// v2: correlation-aware clusters, convex sleeve, pair locks, drawdown guard,
+// and a Monte-Carlo check of the basket under MPPM(gamma=10).
+// ---------------------------------------------------------------------------
+
+const CLUSTER_WORDS = [
+  'bitcoin', 'ethereum', 'solana', 'xrp', 'dogecoin', 'cuba', 'cuban', 'iran', 'israeli', 'taiwan',
+  'ukraine', 'russia', 'putin', 'trump', 'elon', 'musk', 'fed', 'openai',
+  'anthropic', 'china', 'israel', 'venezuela', 'greenland', 'nato', 'satoshi',
+];
+
+/** v2 cluster: shared underlying/theme keyword wins over slug prefix. */
+export function clusterKeyV2(slug) {
+  const tokens = slug.split('-').filter(Boolean);
+  for (const w of CLUSTER_WORDS) if (tokens.includes(w)) return `theme:${w}`;
+  // Sports fixtures: league + two team codes identify one match.
+  if (/^(epl|nba|nfl|nhl|mlb|ucl|lal|bun|sea|scop|atp|wta)-/.test(slug)) {
+    return `match:${tokens.slice(0, 3).join('-')}`;
+  }
+  return clusterKey(slug);
+}
+
+export const CARRY_V2 = {
+  ...CARRY,
+  perMarketCap: 0.035,
+  clusterCap: 0.09,
+  grossTarget: 0.85,
+  maxMarkets: 38,
+  // In-play sports flip fast: only near-decided prices close to the end.
+  inPlayHours: 5,
+  inPlayMinPrice: 0.965,
+};
+
+export function rankCarryV2(markets, nowMs, cfg = CARRY_V2) {
+  return rankCarry(markets, nowMs, cfg)
+    .filter((p) => p.daysToEnd * 24 >= cfg.inPlayHours || p.fav.price >= cfg.inPlayMinPrice)
+    .map((p) => ({ ...p, cluster: clusterKeyV2(p.slug) }));
+}
+
+export const CONVEX = {
+  minPrice: 0.03,
+  maxPrice: 0.2,
+  minVolume24: 25_000,
+  maxSpread: 0.02,
+  ticketFrac: 0.0035, // 0.35% of equity per ticket
+  maxTickets: 12,
+  grossCap: 0.042,
+};
+
+/**
+ * Convex sleeve: small tickets on cheap sides of heavily-traded markets that
+ * settle inside the window. Tournament payoff is skewed toward the top, so a
+ * capped lottery sleeve buys upside convexity while the carry basket pays the
+ * variance bill.
+ */
+export function rankConvex(markets, nowMs, cfg = CONVEX) {
+  const out = [];
+  for (const m of markets) {
+    if (m.endMs <= nowMs + 2 * 3_600_000 || m.endMs > RACE_END_MS) continue;
+    if (m.volume24 < cfg.minVolume24 || m.spread > cfg.maxSpread) continue;
+    const cheap = m.sides.reduce((a, b) => (b.price < a.price ? b : a));
+    if (cheap.price < cfg.minPrice || cheap.price > cfg.maxPrice) continue;
+    out.push({ ...m, fav: cheap, ask: Math.min(0.99, cheap.price + m.spread / 2), cluster: clusterKeyV2(m.slug) });
+  }
+  return out.sort((a, b) => b.volume24 - a.volume24);
+}
+
+export function allocateConvex(picks, equity, cfg = CONVEX) {
+  const ticket = equity * cfg.ticketFrac;
+  const chosen = [];
+  const clusters = new Set();
+  for (const p of picks) {
+    if (chosen.length >= cfg.maxTickets) break;
+    if (clusters.has(p.cluster)) continue; // one ticket per theme
+    clusters.add(p.cluster);
+    chosen.push({ ...p, targetUsd: ticket });
+  }
+  return chosen;
+}
+
+/** Pair lock: buying both sides locks $1 at settlement; take it when cheap. */
+export function pairLockEdge(askYes, askNo) {
+  return 1 - (askYes + askNo);
+}
+
+/** Drawdown guard: scale new buying down as equity falls below start. */
+export function guardScale(equity, startEquity = 100_000) {
+  const dd = 1 - equity / startEquity;
+  if (dd <= 0.015) return 1;
+  if (dd <= 0.03) return 0.5;
+  if (dd <= 0.05) return 0.25;
+  return 0;
+}
+
+/** Deterministic PRNG so simulations are reproducible. */
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Monte-Carlo the carry basket: each pick settles at $1 with modelProb or $0,
+ * spread over its days-to-end splits; report median MPPM(gamma=10) of the
+ * whole 8-split window (flat splits before entry included).
+ */
+export function simulateBasket(picks, equity, { trials = 400, seed = 7, flatSplits = 4 } = {}) {
+  const rand = mulberry32(seed);
+  const scores = [];
+  const profits = [];
+  for (let i = 0; i < trials; i++) {
+    const byDay = new Map();
+    let profit = 0;
+    for (const p of picks) {
+      const win = rand() < modelProb(p.ask, p.daysToEnd);
+      const pnl = win ? p.targetUsd * (1 / p.ask - 1) : -p.targetUsd;
+      profit += pnl;
+      const day = Math.min(7, Math.max(0, Math.floor(p.daysToEnd)));
+      byDay.set(day, (byDay.get(day) ?? 0) + pnl);
+    }
+    const rets = Array.from({ length: flatSplits }, () => 0);
+    for (let d = 0; d < 8 - flatSplits; d++) rets.push((byDay.get(d) ?? 0) / equity);
+    scores.push(mppm(rets));
+    profits.push(profit);
+  }
+  scores.sort((a, b) => a - b);
+  profits.sort((a, b) => a - b);
+  const q = (arr, f) => arr[Math.min(arr.length - 1, Math.floor(f * arr.length))];
+  return {
+    medianMppm: q(scores, 0.5),
+    p10Mppm: q(scores, 0.1),
+    medianProfit: q(profits, 0.5),
+    p10Profit: q(profits, 0.1),
+    probProfit: profits.filter((p) => p > 0).length / trials,
+  };
+}
